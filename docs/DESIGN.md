@@ -19,7 +19,7 @@ Qubes boots PVH qubes directly from `/var/lib/qubes/vm-kernels/<name>/`:
 |---|---|
 | `vmlinuz` | copied unchanged from the Qubes kernel's folder |
 | `modules.img` | copied from the same folder (ext4, becomes `xvdd`) |
-| `initramfs` | Tiny Core's `rootfs64.gz` followed by our overlay (two gzip cpio archives concatenated; the kernel unpacks both) |
+| `initramfs` | a tiny uncompressed cpio archive, then Tiny Core's `rootfs64.gz`, then our overlay (gzip cpio archives, concatenated; Linux unpacks them all). The uncompressed head matters: Xen's domain builder gunzips any initrd that starts with gzip magic and keeps only its first member, which would silently drop the overlay |
 
 The kernel runs `rdinit=/sbin/init`: BusyBox init with our `/etc/inittab`,
 which skips Tiny Core's `tc-config`. Disks: `xvda` root, `xvdb` private,

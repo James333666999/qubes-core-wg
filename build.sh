@@ -12,6 +12,7 @@ ROOTFS=${1:-rootfs64.gz}
 OUT=${OUT:-initramfs.gz}
 MODROOT=${MODROOT:-/lib/modules}
 
+command -v cpio > /dev/null || { echo "build: cpio is not installed (sudo apt install cpio)"; exit 1; }
 [ -s "$ROOTFS" ] || { echo "build: cannot find $ROOTFS (pass its path as the argument)"; exit 1; }
 for f in qvif qlink qvpn qvif-up qvif-down qinit.sh inittab nft-wrapper wg-wrapper qnat.nft nftb/ld.so nftb/bin/nft; do
 	[ -s "$HERE/$f" ] || { echo "build: $HERE/$f missing (qvif/qlink: run 'make'; nftb/: run 'sh fetch-nft.sh')"; exit 1; }
@@ -48,8 +49,24 @@ cp -a "$HERE/nftb" "$W/opt/nftb"
 cp -a "$HERE/wgb" "$W/opt/wgb"
 chmod 755 "$W/usr/local/sbin/"* "$W/etc/qinit.sh" "$W/opt/nftb/ld.so" "$W/opt/nftb/bin/nft" "$W/opt/wgb/ld.so" "$W/opt/wgb/bin/wg"
 chmod 644 "$W/etc/inittab" "$W/etc/qnat.nft"
+# The overlay's top-level entry ('.') is applied to the image's own root directory.
+# mktemp makes $W mode 700, which would lock every non-root user out of the system.
+chmod 755 "$W"
 
 (cd "$W" && find . | cpio -o -H newc -R 0:0 --quiet | gzip -9) > ov2.gz
-cat "$ROOTFS" ov2.gz > "$OUT"
+# Xen's domain builder gunzips any initrd that starts with gzip magic and then keeps
+# only the FIRST gzip member (the rest is silently dropped). Whether our overlay
+# survived used to depend on luck with the sizes (it stops being luck as soon as the
+# overlay is bigger than Tiny Core's rootfs). So the file starts with a tiny
+# UNCOMPRESSED cpio archive: Xen then hands the whole file to Linux untouched, and Linux
+# reads the gzip members that follow, as it does for an early-microcode initrd.
+H=$(mktemp -d)
+mkdir "$H/.qcwg"
+(cd "$H" && echo .qcwg | cpio -o -H newc -R 0:0 --quiet) > ov-hdr.cpio ||
+	{ echo "build: cpio failed while making the header archive"; rm -rf "$H" ov-hdr.cpio; exit 1; }
+rm -rf "$H"
+cat ov-hdr.cpio "$ROOTFS" ov2.gz > "$OUT"
+rm -f ov-hdr.cpio
+[ "$(head -c 2 "$OUT" | od -An -tx1 | tr -d ' \n')" != 1f8b ] || { echo "build: $OUT starts with gzip magic - Xen would drop the overlay"; exit 1; }
 ls -l "$ROOTFS" ov2.gz "$OUT"
 echo "build: done -> $OUT (kernel $KV)"
