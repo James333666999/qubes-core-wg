@@ -96,10 +96,16 @@ BusyBox has `ifconfig` and `route` but cannot create a WireGuard link, so:
 
 Tiny Core has no qrexec and this console has no copy-paste, so nothing is sent
 into the running qube. `mkvpn.sh` packs configs into a tar; dom0 imports it
-over the qube's private volume (`qvm-volume import QUBE:private FILE`); at boot
+over the qube's private volume (`qvm-volume import QUBE:private FILE`, then `qvm-volume resize QUBE:private 16777216`); at boot
 `qvpn` extracts the tar from `/dev/xvdb` into RAM (`/run/vpn`, mode 700). The
 image contains no secrets, nothing is written to disk by the gateway, and
 `wg setconf` reads a mode-600 copy in RAM that is deleted at once.
+
+Qubes writes exactly as many bytes as the volume is long, and newer versions fail a
+shorter file ("not enough data"; `--size` and `--no-resize` do not change that). So the
+import runs with no options, which sizes the volume to the file (about 10 KB), and the
+volume is then grown to 16 MiB. That only silences the disk-space widget's "120% full";
+the tar stays at offset 0 and `tar` ignores everything after its end marker.
 
 ## 8. Bundled binaries
 
@@ -119,10 +125,27 @@ fetched, not committed: the repo contains no third-party binaries.
   inside is `6.18.57-1.qubes.fc41.x86_64`.
 - Typed commands only: `qvpn use` accepts a unique part of a name.
 
-## 10. Limits and ideas
+## 10. Memory and disk
+
+- The private volume holds only the tar. The gateway reads it (`tar xf /dev/xvdb`) and never
+  mounts or writes it, so nothing can fill it.
+- No syslog or kernel-log daemon runs and the firewall has no logging rules. Output goes to
+  the console: the kernel's fixed-size ring buffer in RAM and the qube's console log in dom0.
+- RAM is the real limit. Measured with `free` on a 128 MiB qube with one downstream qube:
+  77 MB visible (the kernel takes about 52 MiB before userspace starts), 44 MB used,
+  18.7 MB shared (the unpacked image), 11.7 MB available. 64 MiB does not boot. Each downstream
+  qube adds a network interface with its own buffers (not measured), and forwarding uses
+  buffers while data moves. 256 MiB is recommended; check `free` with all your qubes running.
+- The kernel sizes the connection-tracking table from RAM. Check
+  `/proc/sys/net/netfilter/nf_conntrack_max` and `nf_conntrack_count` on small qubes.
+
+## 11. Limits and ideas
 
 - IPv4 only. x86_64 only.
 - `qip`/`qgw` are kernel options because Tiny Core has no QubesDB; reading
   them from the system would remove that step.
 - No qrexec, so no `qvm-copy`, no Qubes updates proxy, no clipboard.
+- The image is tied to one kernel version and gets no kernel updates by itself; rebuild after
+  each dom0 kernel update (README: "Updating the kernel"). Idea: stamp the kernel version
+  into the image and have `qinit.sh` warn on a mismatch instead of failing at the mount.
 - Leak-tested on hardware only for `ifconfig wg0 down` (the downstream qube loses all connectivity). DNS and IPv6 leak tests and reboot behaviour are still to do; run them before trusting it.

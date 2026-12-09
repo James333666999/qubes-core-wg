@@ -19,5 +19,11 @@ grep -q '^ok' "$T/flow.out" || fail=1
 echo "== kill switch without /dev/stdin"
 sh tests/test_nodev.sh || fail=1
 
+echo "== qcwg-new.sh (dom0 script, fake qvm-* tools)"
+bash tests/test_newqubes.sh > "$T/newq.out" 2>&1
+grep -E '^(FAIL|[0-9]+ passed)' "$T/newq.out"
+grep -q '^FAIL' "$T/newq.out" && fail=1
+grep -q ' 0 failed' "$T/newq.out" || fail=1
+
 [ "$fail" -eq 0 ] && echo "ALL TESTS PASSED" || echo "TESTS FAILED"
 exit $fail

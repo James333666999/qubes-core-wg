@@ -66,11 +66,15 @@ Check the folder name of your Qubes kernel with `ls $K`.
     qvm-create -C StandaloneVM -l gray --property virt_mode=pvh --property kernel=qcwg sys-vpn
     qvm-features sys-vpn no-default-kernelopts 1
     qvm-prefs sys-vpn maxmem 0
-    qvm-prefs sys-vpn memory 512
+    qvm-prefs sys-vpn memory 256
     qvm-prefs sys-vpn netvm mirage-fw          # or sys-firewall
     qvm-prefs sys-vpn provides_network True
     qvm-prefs sys-vpn ip                       # note it: qip=
     qvm-prefs sys-vpn visible_gateway          # note it: qgw=
+
+Memory: 256 MiB is a comfortable size. 128 MiB booted and ran with one downstream qube and
+about 11 MB free, which leaves little room for more qubes or heavy transfers. 64 MiB does not
+boot: the Qubes kernel alone takes about 52 MiB. Check `free` on the gateway console.
 
 **2. work: build.**
 
@@ -91,9 +95,20 @@ import commands; they amount to:
     qvm-run -p work 'cat ~/vpn.tar' > ~/vpn.tar
     qvm-volume import sys-vpn:private ~/vpn.tar
     shred -u ~/vpn.tar
+    qvm-volume resize sys-vpn:private 16777216
     qvm-prefs sys-vpn kernelopts 'console=hvc0 rdinit=/sbin/init qip=<IP> qgw=<GATEWAY> qwg=<NAME>'
     qvm-start sys-vpn
     sudo xl console sys-vpn                    # leave with Ctrl+]
+
+Qubes imports exactly as many bytes as the volume is long (newer versions refuse a
+shorter file with "not enough data"). So import with no options: the volume becomes the
+size of the tar (about 10 KB), and Qubes' disk-space widget then reports it as "120% full".
+The `resize` (bytes, here 16 MiB) grows it again and silences that; the tar stays at the
+start and the empty part costs nothing. Do not add `--size` or `--no-resize` with a small
+tar: both still demand a file as long as the volume. Settings show whole gigabytes, so
+16 MiB reads as 0 GB; that is harmless. Qubes may also keep the
+previous contents as a revision (`revisions_to_keep`), so old configs can linger until
+the next import.
 
 Then in `work`: `shred -u ~/vpn.tar` and keep the `.conf` files only there.
 
@@ -104,6 +119,27 @@ Then in `work`: `shred -u ~/vpn.tar` and keep the `.conf` files only there.
 console must cut the downstream qube off completely; `qvpn use NAME` restores it.
 
 To start it with Qubes: `qvm-prefs sys-vpn autostart true`.
+
+## Several gateways, each with its own configs
+
+`qcwg-new.sh` does the qube part of step 1 and all of step 3 for as many gateways as
+you want. Run it in dom0; it runs there, so read it first:
+
+    qvm-run -p work 'cat ~/qubes-core-wg/qcwg-new.sh' > ~/qcwg-new.sh
+    less ~/qcwg-new.sh
+    bash ~/qcwg-new.sh
+
+It asks how many gateways, the kernel folder (the newest `qcwg*` is the default), the
+upstream qube (`mirage-fw`), and for each gateway its name and its `.conf` files: a
+folder in `work` (default `~/vpn-NAME`), or files and patterns such as
+`~/vpn/proton-CH*.conf ~/extra/se.conf`. The configs are packed in `work` with
+`mkvpn.sh` first, so a bad config stops the run before anything is created. Then it
+creates each qube (StandaloneVM, PVH, 256 MiB, `no-default-kernelopts`, provides
+network), imports its configs, grows the volume to 16 MiB, and sets `qip=` and `qgw=`.
+Nothing is started unless you say so. A qube that already exists and is a gateway is
+updated instead (this also fixes missing settings), so re-running after a failure is
+safe. The packed tars are shredded in `work` and dom0 as soon as they are imported,
+also when the script stops early. Your original `.conf` files stay where they are.
 
 ## Configs
 
@@ -133,12 +169,46 @@ replaced while the qube runs). No rebuild is needed.
 
 `qip`/`qgw` belong to the qube: if you clone or rename it, update them.
 
+## Updating the kernel
+
+The gateway boots from its own folder in dom0 (`/var/lib/qubes/vm-kernels/qcwg/`), which holds
+*copies* of `vmlinuz` and `modules.img` plus the `initramfs` built here. Qubes' kernel updates
+do not touch it, so the gateway keeps running its old kernel and **gets no kernel security
+fixes** until you rebuild. Do this after each dom0 kernel update.
+
+`vmlinuz`, `modules.img` and the `xen-blkfront.ko` inside the initramfs must all come from the
+same kernel version. If they do not, the disks never appear (`FAILED to mount /dev/xvdd` on the
+console), the kill switch cannot load and the gateway has no network. It fails closed.
+
+1. dom0: update as usual and note the new kernel folder (`ls /var/lib/qubes/vm-kernels`).
+2. Restart `work` so that it runs the new kernel (`uname -r` must match the new version), then
+   `sh build.sh ~/rootfs64.gz`. `build.sh` prints the kernel version it built for.
+3. dom0, into a new folder so you can roll back:
+
+       K=/var/lib/qubes/vm-kernels
+       S=$K/<new Qubes kernel folder>
+       sudo mkdir $K/qcwg-NEWVER
+       sudo cp $S/vmlinuz $S/modules.img $K/qcwg-NEWVER/
+       qvm-run -p work 'cat ~/qubes-core-wg/initramfs.gz' | sudo tee $K/qcwg-NEWVER/initramfs >/dev/null
+       ls -l $K/qcwg-NEWVER          # all three files must be non-empty
+       qvm-kill sys-vpn
+       qvm-prefs sys-vpn kernel qcwg-NEWVER
+       qvm-start sys-vpn
+
+4. On the gateway console check `uname -r` and `qvpn`. To roll back: `qvm-kill sys-vpn`,
+   `qvm-prefs sys-vpn kernel qcwg`, `qvm-start sys-vpn`. Delete the old folder once you are happy.
+
+Your VPN configs and kernel options (`qip`, `qgw`, `qwg`) carry over unchanged. Tiny Core's
+userland is separate: download a newer `rootfs64.gz` and rebuild to update it.
+
 ## Troubleshooting
 
 | symptom | meaning |
 |---|---|
 | `kill switch FAILED to load` | the console shows the `nft` error; check that the kernel's netfilter modules loaded (`qinit:` lines) |
 | `no configs read from /dev/xvdb` | the tar was not imported, or the qube was running during the import |
+| Qubes warns the private volume is "120% full" | the import shrank the volume to the size of the tar. In dom0: `qvm-kill sys-vpn`, `qvm-volume resize sys-vpn:private 16777216`, `qvm-start sys-vpn` |
+| `qvm-volume import` fails with "not enough data (copied N bytes, expected M bytes)" | you used `--size M` or `--no-resize` with a tar shorter than M. Import with no options, then `qvm-volume resize QUBE:private 16777216` |
 | `NO HANDSHAKE` | endpoint unreachable, or the config expired or was revoked (regenerate it). Traffic is blocked, not leaked |
 | `could not create wg0` | the kernel has no `wireguard` module |
 | downstream qube has no network | `qvpn` shows `vifs :` empty: `qvif` did not see it; look for `qvif:` lines on the console |
@@ -154,6 +224,7 @@ replaced while the qube runs). No rebuild is needed.
     build.sh               assembles initramfs.gz (rootfs64.gz + overlay)
     fetch-nft.sh fetch-wg.sh   bundle nft and wg from your Debian qube
     mkvpn.sh               validates configs and packs them for import
+    qcwg-new.sh            dom0: creates several gateway qubes, each with its own configs
     tests/                 fake-xenstore test for qvif, qvpn flow test, regression tests
     docs/DESIGN.md         how and why
     VERSION                0.1.0-alpha
@@ -164,6 +235,8 @@ replaced while the qube runs). No rebuild is needed.
 
 The qvpn flow test loads the real nftables ruleset in a throwaway namespace and
 stubs `ifconfig`, `route` and `wg`. It uses generated fake keys; nothing real.
+The `qcwg-new.sh` test runs the script against fake `qvm-*` tools and a fake `work`
+qube, with the real `mkvpn.sh`.
 It does not replace testing on Xen with a real VPN.
 
 ## Never commit
