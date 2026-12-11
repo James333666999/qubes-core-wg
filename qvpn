@@ -40,29 +40,170 @@ valid_name() {
 	return 0
 }
 
-conf_get() { sed -n "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*//p" "$CONF" | head -n 1 | tr -d '\r '; }
-
-isv4() {
-	case $1 in
-	'' | *[!0-9.]*) return 1 ;;
-	esac
-	[ "$(echo "$1" | tr -cd . | wc -c)" -eq 3 ]
+cmdline_val() {
+	v=
+	set -f
+	for a in $(cat "$CMDLINE" 2>/dev/null); do
+		case $a in "$1"=*) v=${a#"$1"=} ;; esac
+	done
+	set +f
+	printf '%s' "$v"
 }
 
 parse_conf() {
 	ADDR= DNS_VPN= MTU= EP= EP_IP= EP_PORT=
 	[ -f "$CONF" ] || { log "no such config: $CONF"; return 1; }
-	grep -q '^[[:space:]]*PrivateKey' "$CONF" || { log "$CONF has no PrivateKey"; return 1; }
-	ADDR=$(conf_get Address | tr ',' '\n' | grep -v ':' | head -n 1)
-	DNS_VPN=$(conf_get DNS | tr ',' '\n' | grep -v ':' | head -n 1)
-	MTU=$(conf_get MTU)
-	EP=$(conf_get Endpoint)
-	EP_IP=${EP%:*}
-	EP_PORT=${EP##*:}
-	[ -n "$ADDR" ] || { log "no IPv4 Address in $CONF"; return 1; }
-	[ -n "$DNS_VPN" ] || { log "no IPv4 DNS in $CONF"; return 1; }
-	isv4 "$EP_IP" || { log "Endpoint must be an IPv4 address, not '$EP' (mkvpn.sh resolves names for you)"; return 1; }
-	case $EP_PORT in '' | *[!0-9]*) log "bad Endpoint port in '$EP'"; return 1 ;; esac
+
+	QGW_CHK=$(cat "$STATE/qgw" 2>/dev/null)
+	[ -n "$QGW_CHK" ] || QGW_CHK=$(cmdline_val qgw)
+	QVGW_CHK=$(cat "$STATE/qvgw" 2>/dev/null)
+	QIP_CHK=$(cmdline_val qip)
+
+	res=$(awk -v qgw="$QGW_CHK" -v qip="$QIP_CHK" -v qvgw="$QVGW_CHK" '
+	function trim_all(s) { gsub(/[[:space:]]+/, "", s); return s }
+	function is_key(s) { return (length(s) == 44 && s ~ /^[A-Za-z0-9+\/]+[AEIMQUYcgkosw048]=$/) }
+	function is_v4(s,    n, p, i, v) {
+		n = split(s, p, ".")
+		if (n != 4) return 0
+		for (i = 1; i <= 4; i++) {
+			if (p[i] !~ /^(0|[1-9][0-9]*)$/) return 0
+			v = p[i] + 0
+			if (v > 255) return 0
+		}
+		return 1
+	}
+	function is_usable_v4(s,    p, a) {
+		if (!is_v4(s)) return 0
+		split(s, p, ".")
+		a = p[1] + 0
+		if (a == 0 || a == 127 || a >= 224) return 0
+		return 1
+	}
+	function is_v4_cidr(s, minp, req_usable,    idx, ip, pr) {
+		idx = index(s, "/")
+		if (idx == 0) return req_usable ? is_usable_v4(s) : is_v4(s)
+		ip = substr(s, 1, idx - 1)
+		pr = substr(s, idx + 1)
+		if (pr !~ /^(0|[1-9][0-9]*)$/) return 0
+		if (pr + 0 < minp || pr + 0 > 32) return 0
+		return req_usable ? is_usable_v4(ip) : is_v4(ip)
+	}
+	{
+		gsub(/\r/, "")
+		sub(/#.*/, "")
+		line = $0
+		sub(/^[[:space:]]+/, "", line)
+		sub(/[[:space:]]+$/, "", line)
+		if (line == "") next
+		if (line ~ /^\[.*\]$/) {
+			sec = tolower(line)
+			if (sec == "[interface]") { has_if = 1; next }
+			if (sec == "[peer]") { peers++; next }
+			err = "unknown section " line
+			exit
+		}
+		eq = index(line, "=")
+		if (eq == 0) { err = "malformed line in config"; exit }
+		k = tolower(trim_all(substr(line, 1, eq - 1)))
+		v = trim_all(substr(line, eq + 1))
+
+		if (sec == "[interface]") {
+			if (k == "privatekey") {
+				if (priv != "" || !is_key(v)) { err = "invalid or duplicate PrivateKey"; exit }
+				priv = v
+			} else if (k == "address") {
+				m = split(v, arr, ",")
+				for (i = 1; i <= m; i++) {
+					if (arr[i] == "" || index(arr[i], ":") > 0) continue
+					if (!is_v4_cidr(arr[i], 1, 1)) { err = "invalid IPv4 Address '\''" arr[i] "'\''"; exit }
+					if (addr == "") addr = arr[i]
+				}
+			} else if (k == "dns") {
+				m = split(v, arr, ",")
+				for (i = 1; i <= m; i++) {
+					if (arr[i] == "" || index(arr[i], ":") > 0) continue
+					if (!is_usable_v4(arr[i])) { err = "invalid IPv4 DNS '\''" arr[i] "'\''"; exit }
+					if (dns == "") dns = arr[i]
+				}
+			} else if (k == "mtu") {
+				if (v !~ /^[1-9][0-9]*$/ || v + 0 < 576 || v + 0 > 9000) { err = "invalid MTU '\''" v "'\''"; exit }
+				mtu = v
+			} else if (k == "listenport") {
+				if (v !~ /^[1-9][0-9]*$/ || v + 0 > 65535) { err = "invalid ListenPort '\''" v "'\''"; exit }
+			} else if (k ~ /^(fwmark|table|preup|postup|predown|postdown|saveconfig)$/) {
+				# stripped before wg setconf
+			} else {
+				err = "unknown [Interface] key '\''" k "'\''"; exit
+			}
+		} else if (sec == "[peer]") {
+			if (k == "publickey") {
+				if (pub != "" || !is_key(v)) { err = "invalid or duplicate PublicKey"; exit }
+				pub = v
+			} else if (k == "presharedkey") {
+				if (!is_key(v)) { err = "invalid PresharedKey"; exit }
+			} else if (k == "endpoint") {
+				ep = v
+			} else if (k == "allowedips") {
+				m = split(v, arr, ",")
+				for (i = 1; i <= m; i++) {
+					if (arr[i] == "" || index(arr[i], ":") > 0) continue
+					if (!is_v4_cidr(arr[i], 0, 0)) { err = "invalid IPv4 AllowedIPs '\''" arr[i] "'\''"; exit }
+					v4_allowed++
+				}
+			} else if (k == "persistentkeepalive") {
+				if (v !~ /^(off|0|[1-9][0-9]*)$/ || (v ~ /^[0-9]+$/ && v + 0 > 65535)) {
+					err = "invalid PersistentKeepalive '\''" v "'\''"; exit
+				}
+			} else {
+				err = "unknown [Peer] key '\''" k "'\''"; exit
+			}
+		} else {
+			err = "key outside section"; exit
+		}
+	}
+	END {
+		if (err != "") { print "ERR|" err; exit }
+		if (!has_if || priv == "") { print "ERR|missing PrivateKey"; exit }
+		if (peers != 1 || pub == "") { print "ERR|must have one [Peer] with a valid PublicKey"; exit }
+		if (addr == "") { print "ERR|no IPv4 Address"; exit }
+		if (dns == "") { print "ERR|no IPv4 DNS"; exit }
+		if (v4_allowed < 1) { print "ERR|no IPv4 AllowedIPs"; exit }
+		c = index(ep, ":")
+		if (c == 0 || index(substr(ep, c + 1), ":") > 0) {
+			print "ERR|Endpoint must be IPv4:PORT, not '\''" ep "'\''"; exit
+		}
+		ep_ip = substr(ep, 1, c - 1)
+		ep_port = substr(ep, c + 1)
+		if (!is_usable_v4(ep_ip)) {
+			print "ERR|Endpoint must be a usable IPv4 address, not '\''" ep "'\'' (mkvpn.sh resolves names for you)"; exit
+		}
+		if (ep_port !~ /^[1-9][0-9]*$/ || ep_port + 0 < 1 || ep_port + 0 > 65535) {
+			print "ERR|bad Endpoint port in '\''" ep "'\''"; exit
+		}
+		if (dns == ep_ip) {
+			print "ERR|DNS (" dns ") cannot equal Endpoint (" ep_ip ")"; exit
+		}
+		if ((qgw != "" && (dns == qgw || ep_ip == qgw)) ||
+		    (qip != "" && (dns == qip || ep_ip == qip)) ||
+		    (qvgw != "" && (dns == qvgw || ep_ip == qvgw))) {
+			print "ERR|DNS or Endpoint collides with local uplink/gateway address"; exit
+		}
+		print "OK|" addr "|" dns "|" mtu "|" ep_ip "|" ep_port
+	}
+	' "$CONF")
+
+	tag=${res%%|*}
+	rest=${res#*|}
+	if [ "$tag" != OK ]; then
+		log "$CONF: $rest"
+		return 1
+	fi
+	# Parse pipe-separated fields safely (even when optional mtu is empty!)
+	ADDR=${rest%%|*}; rest=${rest#*|}
+	DNS_VPN=${rest%%|*}; rest=${rest#*|}
+	MTU=${rest%%|*}; rest=${rest#*|}
+	EP_IP=${rest%%|*}; EP_PORT=${rest#*|}
+	EP=$EP_IP:$EP_PORT
 	return 0
 }
 
@@ -123,15 +264,36 @@ EOF
 # nft reads the ruleset from a file: 'nft -f -' needs /dev/stdin, which this
 # minimal userland does not have. (The ruleset holds no secrets.)
 load_ruleset() {
-	ruleset > "$STATE/qvpn.nft" && nft -f "$STATE/qvpn.nft"
+	if (umask 077; ruleset > "$STATE/qvpn.nft") && nft -f "$STATE/qvpn.nft"; then
+		nft delete table inet qnat 2>/dev/null
+		nft delete table ip qnat 2>/dev/null
+		return 0
+	fi
+	return 1
 }
 
 # Reloading the table empties the 'allowed' set; refill it from the host routes
 # qvif-up added (one per downstream qube).
 resync_allowed() {
-	route -n 2>/dev/null | awk '$8 ~ /^vif/ && $4 ~ /H/ {print $8, $1}' | while read -r v a; do
+	route -n 2>/dev/null | awk '$8 ~ /^vif[0-9]+\.[0-9]+$/ && $4 ~ /H/ && $1 ~ /^[0-9.]+$/ {print $8, $1}' | while read -r v a; do
 		nft add element inet "$TABLE" allowed "{ \"$v\" . $a }" 2>/dev/null
 	done
+}
+
+flush_conntrack() {
+	modprobe nf_conntrack_netlink 2>/dev/null
+	qlink flush-ct 2>/dev/null || true
+}
+
+valid_tar() {
+	# 'exit' in a main rule still runs END, so END must not undo a rejection.
+	tar tvf "$1" 2>/dev/null | awk '
+		NF != 6 { bad = 1; exit }
+		$1 ~ /^d/ && ($6 == "wg" || $6 == "wg/") { next }
+		$1 ~ /^-/ && $3 + 0 <= 65536 && ($6 == "wg/default" || $6 ~ /^wg\/[a-z0-9_-]+\.conf$/) { ok = 1; next }
+		{ bad = 1; exit }
+		END { exit ((ok && !bad) ? 0 : 1) }
+	'
 }
 
 load_configs() {
@@ -142,6 +304,12 @@ load_configs() {
 		log "no $dev: no VPN configs"
 		return 1
 	fi
+	if ! valid_tar "$dev"; then
+		sz=$(cat "/sys/class/block/${dev##*/}/size" 2>/dev/null)
+		log "refusing invalid or empty config archive on $dev (${sz:-?} sectors)"
+		return 1
+	fi
+	rm -rf "$VPNDIR"
 	err=$(tar xf "$dev" -C "$VPNROOT" 2>&1 | head -n 2)
 	chmod -R go-rwx "$VPNROOT" 2>/dev/null
 	[ -n "$(names)" ] && return 0
@@ -174,10 +342,7 @@ resolve_name() {
 }
 
 default_name() {
-	n=
-	for a in $(cat "$CMDLINE" 2>/dev/null); do
-		case $a in qwg=*) n=${a#qwg=} ;; esac
-	done
+	n=$(cmdline_val qwg)
 	if [ -n "$n" ]; then
 		if m=$(resolve_name "$n"); then
 			n=$m
@@ -186,7 +351,8 @@ default_name() {
 			n=
 		fi
 	fi
-	[ -n "$n" ] || n=$(tr -d ' \r\n' < "$VPNDIR/default" 2>/dev/null)
+	[ -n "$n" ] || n=$(tr -d ' \t\r\n' < "$VPNDIR/default" 2>/dev/null)
+	valid_name "$n" && [ -f "$VPNDIR/$n.conf" ] || n=
 	[ -n "$n" ] || n=$(names | head -n 1)
 	echo "$n"
 }
@@ -204,6 +370,21 @@ wait_handshake() {
 	return 1
 }
 
+write_wgconf() {
+	awk '
+		{
+			gsub(/\r/, "")
+			sub(/#.*/, "")
+			line = $0
+			sub(/^[[:space:]]+/, "", line)
+			sub(/[[:space:]]+$/, "", line)
+			if (line == "") next
+			if (tolower(line) ~ /^(address|dns|mtu|table|preup|postup|predown|postdown|saveconfig)[[:space:]]*=/) next
+			print line
+		}
+	' "$1"
+}
+
 # Bring the tunnel up with config NAME, from nothing or from another config.
 activate() {
 	NAME=$1
@@ -212,39 +393,72 @@ activate() {
 	[ -f "$CONF" ] || { log "no config named '$NAME'. Available: $(names | tr '\n' ' ')"; return 1; }
 	parse_conf || return 1 # a bad config leaves the running tunnel untouched
 
-	load_ruleset || { log "FAILED to load the ruleset; nothing changed"; return 1; }
-	resync_allowed
-	log "kill switch loaded for $NAME (endpoint $EP_IP:$EP_PORT)"
+	(
+		command -v flock >/dev/null 2>&1 && flock 9
 
-	if [ ! -d "$SYSNET/$WG_IF" ]; then
-		modprobe wireguard 2>/dev/null
-		qlink add "$WG_IF" wireguard "${MTU:-1420}" || { log "could not create $WG_IF (wireguard module?). Staying closed."; return 1; }
-	fi
+		load_ruleset || { log "FAILED to load the ruleset; nothing changed"; exit 1; }
+		resync_allowed
+		log "kill switch loaded for $NAME (endpoint $EP_IP:$EP_PORT)"
 
-	# wg setconf rejects wg-quick keys, so strip them. Keys never touch disk.
-	# (a mode-600 copy in RAM for a moment: wg wants a file, and /dev/stdin is missing here)
-	WGTMP=$STATE/qvpn.wg
-	(umask 077; sed -r '/^[[:space:]]*(Address|DNS|MTU|Table|PreUp|PostUp|PreDown|PostDown|SaveConfig)[[:space:]]*=/d' "$CONF" > "$WGTMP")
-	wg setconf "$WG_IF" "$WGTMP"
-	rc=$?
-	rm -f "$WGTMP"
-	[ "$rc" -eq 0 ] || { log "wg setconf failed. Staying closed."; return 1; }
-	PEER=$(wg show "$WG_IF" peers | head -n 1)
-	[ -n "$PEER" ] && wg set "$WG_IF" peer "$PEER" persistent-keepalive 25
+		# Recreate wg0 on every switch so old keys, ListenPort, stats, and
+		# address-bound masquerade state never carry over into the new tunnel.
+		if [ -d "$SYSNET/$WG_IF" ]; then
+			ifconfig "$WG_IF" down 2>/dev/null
+			qlink del "$WG_IF" 2>/dev/null
+		fi
+		if [ ! -d "$SYSNET/$WG_IF" ]; then
+			modprobe wireguard 2>/dev/null
+			qlink add "$WG_IF" wireguard "${MTU:-1420}" || {
+				log "could not create $WG_IF (wireguard module?). Staying closed."
+				ADDR= DNS_VPN= EP_IP= EP_PORT= load_ruleset
+				resync_allowed
+				exit 1
+			}
+		fi
 
-	ifconfig "$WG_IF" "${ADDR%/*}" netmask 255.255.255.255 mtu "${MTU:-1420}" up || { log "could not configure $WG_IF"; return 1; }
+		WGTMP=$STATE/qvpn.wg
+		trap 'rm -f "$WGTMP"' EXIT INT TERM HUP
+		(umask 077; write_wgconf "$CONF" > "$WGTMP")
+		wg setconf "$WG_IF" "$WGTMP"
+		rc=$?
+		rm -f "$WGTMP"
+		trap - EXIT INT TERM HUP
+		if [ "$rc" -ne 0 ]; then
+			log "wg setconf failed. Staying closed."
+			ifconfig "$WG_IF" down 2>/dev/null
+			qlink del "$WG_IF" 2>/dev/null
+			ADDR= DNS_VPN= EP_IP= EP_PORT= load_ruleset
+			resync_allowed
+			exit 1
+		fi
+		for PEER in $(wg show "$WG_IF" peers); do
+			wg set "$WG_IF" peer "$PEER" persistent-keepalive 25
+		done
 
-	# The endpoint keeps going out of the uplink; everything else goes into the
-	# tunnel via two /1 routes (the WireGuard "default route override" trick).
-	OLDEP=$(cat "$STATE/qvpn.ep" 2>/dev/null)
-	[ -n "$OLDEP" ] && [ "$OLDEP" != "$EP_IP" ] && route del -host "$OLDEP" 2>/dev/null
-	QGW=$(cat "$STATE/qgw" 2>/dev/null)
-	[ -n "$QGW" ] && route add -host "$EP_IP" gw "$QGW" dev "$UPLINK" 2>/dev/null
-	route add -net 0.0.0.0 netmask 128.0.0.0 dev "$WG_IF" 2>/dev/null
-	route add -net 128.0.0.0 netmask 128.0.0.0 dev "$WG_IF" 2>/dev/null
-	echo "nameserver $DNS_VPN" > "$RESOLV"
-	echo "$EP_IP" > "$STATE/qvpn.ep"
-	echo "$NAME" > "$STATE/qvpn.cur"
+		if ! ifconfig "$WG_IF" "${ADDR%/*}" netmask 255.255.255.255 mtu "${MTU:-1420}" up; then
+			log "could not configure $WG_IF. Staying closed."
+			qlink del "$WG_IF" 2>/dev/null
+			ADDR= DNS_VPN= EP_IP= EP_PORT= load_ruleset
+			resync_allowed
+			exit 1
+		fi
+
+		# Flush conntrack so stale SNAT/DNAT/uplink entries from a previous
+		# tunnel cannot leak into or across the new tunnel.
+		flush_conntrack
+
+		# The endpoint keeps going out of the uplink; everything else goes into the
+		# tunnel via two /1 routes (the WireGuard "default route override" trick).
+		OLDEP=$(cat "$STATE/qvpn.ep" 2>/dev/null)
+		[ -n "$OLDEP" ] && [ "$OLDEP" != "$EP_IP" ] && route del -host "$OLDEP" 2>/dev/null
+		QGW=$(cat "$STATE/qgw" 2>/dev/null)
+		[ -n "$QGW" ] && route add -host "$EP_IP" gw "$QGW" dev "$UPLINK" 2>/dev/null
+		route add -net 0.0.0.0 netmask 128.0.0.0 dev "$WG_IF" 2>/dev/null
+		route add -net 128.0.0.0 netmask 128.0.0.0 dev "$WG_IF" 2>/dev/null
+		echo "nameserver $DNS_VPN" > "$RESOLV"
+		echo "$EP_IP" > "$STATE/qvpn.ep"
+		echo "$NAME" > "$STATE/qvpn.cur"
+	) 9>"$STATE/qvpn.lock" || return 1
 
 	if wait_handshake; then
 		log "tunnel up: $NAME ($WG_IF ${ADDR%/*} -> $EP_IP:$EP_PORT), handshake ok"
@@ -256,8 +470,18 @@ activate() {
 }
 
 closed_load() {
-	ADDR= DNS_VPN= EP_IP= EP_PORT=
-	load_ruleset
+	(
+		command -v flock >/dev/null 2>&1 && flock 9
+		ADDR= DNS_VPN= EP_IP= EP_PORT=
+		load_ruleset || exit 1
+		resync_allowed
+		if [ -d "$SYSNET/$WG_IF" ]; then
+			ifconfig "$WG_IF" down 2>/dev/null
+			qlink del "$WG_IF" 2>/dev/null
+		fi
+		flush_conntrack
+		rm -f "$STATE/qvpn.cur"
+	) 9>"$STATE/qvpn.lock"
 }
 
 status() {
@@ -278,6 +502,8 @@ status() {
 	echo "vifs   : $(route -n 2>/dev/null | awk '$8 ~ /^vif/ && $4 ~ /H/ {printf "%s=%s ", $8, $1}')"
 	if nft list table inet "$TABLE" >/dev/null 2>&1; then
 		echo "killsw : loaded"
+	elif nft list table inet qnat >/dev/null 2>&1; then
+		echo "killsw : NAT-ONLY (NO VPN)"
 	else
 		echo "killsw : MISSING"
 	fi
@@ -302,10 +528,11 @@ use)
 	;;
 ruleset)
 	CONF=$VPNDIR/${2:-$(default_name)}.conf
-	parse_conf >/dev/null 2>&1
+	parse_conf >/dev/null 2>&1 || exit 1
 	ruleset
 	;;
 parse)
+	valid_name "$2" || { log "bad config name '$2'"; exit 1; }
 	CONF=$VPNDIR/$2.conf
 	parse_conf || exit 1
 	echo "address=$ADDR dns=$DNS_VPN mtu=${MTU:-default} endpoint=$EP_IP port=$EP_PORT"

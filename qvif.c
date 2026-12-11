@@ -7,13 +7,13 @@
  *     (UP VIFNAME IP...), then write hotplug-status=connected, which is what
  *     lets xen-netback finish the xenbus state change;
  *   - when a backend goes away (or reaches Closing/Closed): run the "down"
- *     script (DOWN VIFNAME IP...).
+ *     script (DOWN VIFNAME IP...); if it later reconnects, bring it up again.
  *
  * It speaks the xenstore wire protocol directly over /dev/xen/xenbus (or
  * /proc/xen/xenbus). "-s PATH" connects to a unix socket instead, which is
  * how it is tested against a fake xenstore.
  *
- * Build: gcc -O2 -static -Wall -o qvif qvif.c
+ * Build: gcc -O2 -static -Wall -Wextra -Werror -o qvif qvif.c
  */
 #define _GNU_SOURCE
 #include <ctype.h>
@@ -49,7 +49,7 @@ struct xsmsg {
 
 struct dev {
 	int used, dom, handle;
-	int state; /* 0 = new, 1 = up, 2 = torn down (waiting for node to vanish) */
+	int state; /* 0 = new, 1 = up, 2 = torn down (recoverable if frontend reconnects) */
 	int seen;
 	char ips[256];
 };
@@ -226,25 +226,84 @@ static int xs_watch(const char *path, const char *token)
 	return r;
 }
 
-static int all_digits(const char *s)
+static int parse_u16(const char *s, int *out)
 {
+	unsigned long v = 0;
+	size_t n = 0;
+
 	if (!*s)
 		return 0;
-	for (; *s; s++)
-		if (!isdigit((unsigned char)*s))
+	if (s[0] == '0' && s[1] != '\0')
+		return 0;
+	for (; *s; s++) {
+		if (!isdigit((unsigned char)*s) || ++n > 5)
 			return 0;
+		v = v * 10UL + (unsigned long)(*s - '0');
+	}
+	if (v > 32767UL)
+		return 0;
+	*out = (int)v;
 	return 1;
 }
 
-/* Keep only digits, dots, spaces: the value ends up in argv of a script. */
+static int valid_ipv4(const char *s)
+{
+	int oct;
+
+	for (oct = 0; oct < 4; oct++) {
+		unsigned int v = 0;
+		int nd = 0;
+
+		if (!isdigit((unsigned char)*s))
+			return 0;
+		if (*s == '0' && isdigit((unsigned char)s[1]))
+			return 0;
+		while (isdigit((unsigned char)*s)) {
+			if (++nd > 3)
+				return 0;
+			v = v * 10U + (unsigned int)(*s - '0');
+			s++;
+		}
+		if (v > 255U)
+			return 0;
+		if (oct < 3) {
+			if (*s != '.')
+				return 0;
+			s++;
+		}
+	}
+	return *s == '\0';
+}
+
+/* Extract only valid dotted-quad IPv4 tokens (stripping optional /32). */
 static void clean_ips(const char *in, char *out, size_t n)
 {
-	size_t j = 0;
+	char buf[512];
+	char *save = NULL, *tok;
+	size_t pos = 0;
 
-	for (; *in && j + 1 < n; in++)
-		if (isdigit((unsigned char)*in) || *in == '.' || *in == ' ')
-			out[j++] = *in;
-	out[j] = 0;
+	snprintf(buf, sizeof(buf), "%s", in);
+	out[0] = '\0';
+	for (tok = strtok_r(buf, " \t\r\n;,", &save); tok; tok = strtok_r(NULL, " \t\r\n;,", &save)) {
+		char *slash = strchr(tok, '/');
+		size_t tl;
+
+		if (slash) {
+			if (strcmp(slash, "/32") != 0)
+				continue;
+			*slash = '\0';
+		}
+		if (!valid_ipv4(tok))
+			continue;
+		tl = strlen(tok);
+		if (pos + (pos ? 1U : 0U) + tl + 1U > n)
+			break;
+		if (pos)
+			out[pos++] = ' ';
+		memcpy(out + pos, tok, tl);
+		pos += tl;
+		out[pos] = '\0';
+	}
 }
 
 static int run_script(const char *script, const char *vif, const char *ips)
@@ -345,37 +404,56 @@ static void scan(void)
 	if (xs_req(XS_DIRECTORY, "backend/vif", 12, &dl, &dll) == 0) {
 		for (p = dl; p < dl + dll; p += strlen(p) + 1) {
 			char dp[64];
+			int dom;
 
-			if (!all_digits(p))
+			if (!parse_u16(p, &dom))
 				continue;
-			snprintf(dp, sizeof(dp), "backend/vif/%s", p);
+			snprintf(dp, sizeof(dp), "backend/vif/%d", dom);
 			if (xs_req(XS_DIRECTORY, dp, (uint32_t)strlen(dp) + 1, &hl, &hll) < 0)
 				continue;
 			for (q = hl; q < hl + hll; q += strlen(q) + 1) {
 				char path[96], sp[112], *st;
 				struct dev *d;
-				int stn;
+				int handle, stn;
 
-				if (!all_digits(q))
+				if (!parse_u16(q, &handle))
 					continue;
-				snprintf(path, sizeof(path), "%s/%s", dp, q);
+				snprintf(path, sizeof(path), "%s/%d", dp, handle);
 				snprintf(sp, sizeof(sp), "%s/state", path);
 				st = xs_read(sp);
 				if (!st)
 					continue; /* still being created */
-				stn = atoi(st);
+				if (!parse_u16(st, &stn)) {
+					free(st);
+					continue;
+				}
 				free(st);
-				d = find_dev(atoi(p), atoi(q), 1);
+				d = find_dev(dom, handle, 1);
 				if (!d)
 					continue;
 				d->seen = 1;
-				if (stn >= 5) { /* Closing / Closed */
+				if (stn == 5 || stn == 6) { /* XenbusStateClosing / Closed */
 					if (d->state == 1)
 						dev_down(d);
 					continue;
 				}
-				if (d->state == 0)
+				if (stn >= 1 && stn <= 4 && (d->state == 0 || d->state == 2)) {
 					dev_up(d, path);
+				} else if (stn >= 1 && stn <= 4 && d->state == 1) {
+					/* Removed and re-created between two scans (e.g. a quick
+					 * netvm change): the new node has no hotplug-status yet,
+					 * and netback waits for it. */
+					char hp[128], *hs;
+
+					snprintf(hp, sizeof(hp), "%s/hotplug-status", path);
+					hs = xs_read(hp);
+					if (!hs) {
+						logf_("%s re-created, setting it up again", path);
+						dev_down(d);
+						dev_up(d, path);
+					}
+					free(hs);
+				}
 			}
 			free(hl);
 		}
@@ -395,15 +473,22 @@ static int open_store(const char *sock, const char *dev)
 {
 	if (sock) {
 		struct sockaddr_un a;
-		int s = socket(AF_UNIX, SOCK_STREAM, 0);
+		int s;
 
+		if (strlen(sock) >= sizeof(a.sun_path)) {
+			errno = ENAMETOOLONG;
+			return -1;
+		}
+		s = socket(AF_UNIX, SOCK_STREAM, 0);
 		if (s < 0)
 			return -1;
 		memset(&a, 0, sizeof(a));
 		a.sun_family = AF_UNIX;
-		snprintf(a.sun_path, sizeof(a.sun_path), "%s", sock);
-		if (connect(s, (struct sockaddr *)&a, sizeof(a)) < 0)
+		memcpy(a.sun_path, sock, strlen(sock) + 1);
+		if (connect(s, (struct sockaddr *)&a, sizeof(a)) < 0) {
+			close(s);
 			return -1;
+		}
 		return s;
 	}
 	if (dev)

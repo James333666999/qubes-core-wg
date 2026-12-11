@@ -4,7 +4,7 @@
 #   make clean
 # Static linking matters: Tiny Core's userland has no glibc of its own to rely on.
 CC     ?= cc
-CFLAGS ?= -O2 -Wall -Wextra
+CFLAGS ?= -O2 -Wall -Wextra -Werror
 
 all: qvif qlink
 
