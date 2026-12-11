@@ -56,7 +56,11 @@ clean() { LC_ALL=C tr -cd '\11\12\40-\176'; }
 # quote one argument for the shell in the other qube
 shq() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
 
-isv4() { [[ ${1:-} =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]]; }
+isv4() {
+	local IFS=. o
+	[[ ${1:-} =~ ^(0|[1-9][0-9]{0,2})(\.(0|[1-9][0-9]{0,2})){3}$ ]] || return 1
+	for o in $1; do [ "$o" -le 255 ] || return 1; done
+}
 
 # ask VAR "question" [default]   (end of input is fatal, so nothing can loop forever)
 ask() {
@@ -176,7 +180,7 @@ done
 
 while :; do
 	ask NETVM "Upstream qube (firewall/netvm) for the gateways" "mirage-fw"
-	qvm-check --quiet "$NETVM" 2> /dev/null && break
+	[[ $NETVM =~ ^[A-Za-z][A-Za-z0-9_-]{0,30}$ ]] && qvm-check --quiet "$NETVM" 2> /dev/null && break
 	echo "  no qube called $NETVM"
 done
 
@@ -234,7 +238,7 @@ while [ "$i" -lt "$COUNT" ]; do
 	rc=$?
 	PEND="$PEND$n "
 	size=$(printf '%s\n' "$out" | sed -n 's/^SIZE \([0-9][0-9]*\)$/\1/p' | tail -n 1)
-	if [ "$rc" -ne 0 ] || [ -z "$size" ]; then
+	if [ "$rc" -ne 0 ] || ! [[ $size =~ ^[1-9][0-9]{0,7}$ ]] || [ "$size" -lt 512 ] || [ "$size" -gt "$VOLSIZE" ]; then
 		echo "  $n: FAILED"
 		printf '%s\n' "$out" | sed 's/^/    /'
 		die "nothing was created. Fix the problem above and run the script again."
@@ -277,7 +281,7 @@ while [ "$i" -lt "$COUNT" ]; do
 	qvm-prefs "$n" netvm "$NETVM" || die "could not set netvm on $n"
 	qvm-prefs "$n" provides_network True || die "could not set provides_network on $n"
 
-	qvm-run -p "$WORK" "cat \"\$HOME/.qcwg-$n.tar\"" > "$TMP/$n.tar" || die "could not read the packed configs of $n from $WORK"
+	(set -o pipefail; qvm-run -p "$WORK" "cat \"\$HOME/.qcwg-$n.tar\"" | head -c "$((${PACKED[$i]} + 1))" > "$TMP/$n.tar") || [ -s "$TMP/$n.tar" ] || die "could not read the packed configs of $n from $WORK"
 	got=$(wc -c < "$TMP/$n.tar" | tr -d ' ')
 	[ "$got" = "${PACKED[$i]}" ] || die "the packed configs of $n arrived as $got bytes, expected ${PACKED[$i]}"
 	qvm-volume import "$n:private" "$TMP/$n.tar" || die "import into $n failed (volume untouched?)"

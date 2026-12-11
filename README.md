@@ -51,7 +51,7 @@ If you rely on this for anonymity, run your own leak tests first.
   gateway): `gcc`, `make`, `cpio`, `gzip`, `tar`, `nftables`,
   and `wireguard-tools` (or let `fetch-wg.sh` download it).
 - Tiny Core's `rootfs64.gz` (x86_64), e.g.
-  `curl -LO http://tinycorelinux.net/17.x/x86_64/release/distribution_files/rootfs64.gz`
+  `curl -fsSLO https://distro.ibiblio.org/tinycorelinux/17.x/x86_64/release/distribution_files/rootfs64.gz` (`build.sh` verifies its pinned SHA-256; override with `ROOTFS_SHA256=...` for newer Tiny Core releases)
 
 ## Quick start
 
