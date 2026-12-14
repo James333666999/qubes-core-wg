@@ -166,6 +166,33 @@ def main():
     assert q.poll() is None, "qvif exited unexpectedly"
     print("ok: no duplicate down calls, helper still running")
 
+    # a backend that closed and then comes back (frontend reconnect, e.g. a netvm change)
+    xs.add_dev(13, 0, "10.137.0.70")
+    wait_for(lambda: "up vif13.0 10.137.0.70" in calls(), "up 13/0")
+    xs.set("backend/vif/13/0/state", "5")  # Closing
+    wait_for(lambda: "down vif13.0 10.137.0.70" in calls(), "down 13/0")
+    xs.set("backend/vif/13/0/state", "2")  # InitWait again
+    wait_for(lambda: calls().count("up vif13.0 10.137.0.70") == 2, "second up 13/0")
+    print("ok: a torn-down device that reconnects is brought up again")
+
+    # node removed and re-created between two scans: no hotplug-status on the new one
+    xs.add_dev(15, 0, "10.137.0.71")
+    wait_for(lambda: xs.kv.get("backend/vif/15/0/hotplug-status") == "connected", "hotplug-status 15/0")
+    del xs.kv["backend/vif/15/0/hotplug-status"]
+    xs.set("backend/vif/15/0/state", "2")
+    wait_for(lambda: xs.kv.get("backend/vif/15/0/hotplug-status") == "connected", "re-created 15/0 set up again")
+    c = calls()
+    i = max(i for i, x in enumerate(c) if x == "down vif15.0 10.137.0.71")
+    assert "up vif15.0 10.137.0.71" in c[i:], c
+    print("ok: a re-created node (no hotplug-status) is torn down and set up again")
+
+    # only plain dotted quads reach the scripts: no leading zeros, no other prefixes, no octets > 255
+    xs.add_dev(17, 0, "010.1.1.1 10.137.0.5/24 10.137.0.6/32 10.137.0.7 300.1.1.1 10.137.0.8;reboot")
+    wait_for(lambda: any(x.startswith("up vif17.0") for x in calls()), "up 17/0")
+    assert "up vif17.0 10.137.0.6 10.137.0.7 10.137.0.8" in calls(), calls()
+    print("ok: address list cleaned to valid dotted quads (a /32 suffix is stripped)")
+
+    assert q.poll() is None, "qvif exited unexpectedly"
     q.terminate()
     q.wait()
     print("calls:", *calls(), sep="\n  ")

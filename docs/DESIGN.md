@@ -149,3 +149,56 @@ fetched, not committed: the repo contains no third-party binaries.
   each dom0 kernel update (README: "Updating the kernel"). Idea: stamp the kernel version
   into the image and have `qinit.sh` warn on a mismatch instead of failing at the mount.
 - Leak-tested on hardware only for `ifconfig wg0 down` (the downstream qube loses all connectivity). DNS and IPv6 leak tests and reboot behaviour are still to do; run them before trusting it.
+
+## 12. Input hardening
+
+Everything that reaches the gateway from outside is checked before it is used. All of it is
+covered by `tests/test_hardening.sh`. When it was written it was also run against the code
+from before this section: 71 of its 97 checks failed there, so the checks do detect the old behaviour.
+
+**Config grammar.** Values from a `.conf` end up inside the nft ruleset (`DNS`,
+`Endpoint`) and in route and interface commands, so they are never pasted in as text. A config is parsed
+by a strict allow-list, in two places that share the same rules: `mkvpn.sh` when
+packing, and `qvpn` when loading (the volume could have been written by something
+else). Sections `[Interface]` and exactly one `[Peer]`; known keys only; every value is
+checked as its exact type (32-byte base64 keys, IPv4 CIDRs, MTU 576-9000, ports 1-65535).
+IPv6 entries are ignored, as everywhere else. `Endpoint` must be a usable IPv4
+address with a port (`mkvpn.sh` resolves names), and neither it nor the DNS address may
+be loopback, `0.x`, 224 or above, each other, or one of the gateway's own addresses.
+wg-quick keys (`PostUp`, `Table`, ...) are accepted but removed before `wg setconf`;
+nothing here ever runs them. Before this, a `DNS` line such as
+`10.2.0.1;oifname"eth0"accept` was copied into the ruleset and nft loaded it, so a hostile
+config could write its own rules into the kill-switch table.
+
+**Config archive.** `valid_tar` lists the archive (`tar tv`) before anything is
+extracted and refuses the whole thing unless it holds only the directory `wg/`, regular
+files `wg/default` and `wg/NAME.conf` (`NAME` = `[a-z0-9_-]+`, at most 64 KiB each), and at
+least one file. Symlinks, hard links, devices, absolute paths, `..`, subdirectories and
+names with spaces fail the check. It relies on `tar tv` printing six fields per
+entry, which GNU tar and busybox tar both do, and on listing extra text (`->`, `link
+to`) for links, which makes them fail the field count. A volume of zeros fails too.
+
+**Switching.** `qvpn use` runs under a lock (`flock` when busybox has it), loads the
+ruleset first, deletes and recreates `wg0` (so no key, port or masquerade state carries
+over), and flushes conntrack once the new interface is configured (`qlink flush-ct`).
+The kill switch is loaded the whole time; while `wg0` does not exist the forward chain has no
+output interface it may use, so nothing leaves.
+
+**Boot order.** Forwarding, IPv6, redirects and source routing are switched off before the network
+drivers load; the ruleset is loaded before `eth0` gets an address; only then is
+forwarding turned on and the tunnel started. If the ruleset fails to load the uplink is
+not configured at all.
+
+**vif hotplug.** `qvif` passes only dotted quads (no leading zeros, `/32` stripped) to the
+scripts, which check the vif name and every address again. A backend that closes and
+comes back, or one that is re-created without a `hotplug-status`, is set up again.
+
+**Build.** `build.sh` refuses a `rootfs64.gz` whose SHA-256 differs from the pinned
+Tiny Core 17.x value (`ROOTFS_SHA256=...` overrides it). To move the pin to a new
+release: download it, compare its md5 with the `rootfs64.gz.md5.txt` next to it on the
+Tiny Core mirror, then put its `sha256sum` in `build.sh`. `make strict` and `make test`
+build with `-Werror`; the default build does not, so a newer compiler cannot break the build.
+
+Not covered by the tests: busybox's own `awk` and `tar` (the tests use mawk and GNU tar),
+and real Xen. On the gateway, `qvpn parse NAME` for each config and a boot with a
+config that has `PostUp` in it are the quick checks.

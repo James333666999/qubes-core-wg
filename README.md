@@ -237,7 +237,10 @@ The qvpn flow test loads the real nftables ruleset in a throwaway namespace and
 stubs `ifconfig`, `route` and `wg`. It uses generated fake keys; nothing real.
 The `qcwg-new.sh` test runs the script against fake `qvm-*` tools and a fake `work`
 qube, with the real `mkvpn.sh`.
-It does not replace testing on Xen with a real VPN.
+`tests/test_hardening.sh` feeds hostile configs, archives and arguments to `qvpn`,
+`mkvpn.sh`, `qvif-up/down`, `qlink` and `build.sh` (see docs/DESIGN.md, section 12).
+It does not replace testing on Xen with a real VPN, and it runs GNU tar and mawk, not
+the busybox versions the gateway uses.
 
 ## Never commit
 

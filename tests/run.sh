@@ -19,6 +19,12 @@ grep -q '^ok' "$T/flow.out" || fail=1
 echo "== kill switch without /dev/stdin"
 sh tests/test_nodev.sh || fail=1
 
+echo "== input hardening (configs, archives, conntrack, qvif-up/down, build.sh hash gate)"
+sh tests/test_hardening.sh > "$T/hard.out" 2>&1
+grep -E '^(FAIL|skip|[0-9]+ passed)' "$T/hard.out"
+grep -q '^FAIL' "$T/hard.out" && fail=1
+grep -q ' 0 failed' "$T/hard.out" || fail=1
+
 echo "== qcwg-new.sh (dom0 script, fake qvm-* tools)"
 bash tests/test_newqubes.sh > "$T/newq.out" 2>&1
 grep -E '^(FAIL|[0-9]+ passed)' "$T/newq.out"
