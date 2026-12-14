@@ -12,8 +12,26 @@ ROOTFS=${1:-rootfs64.gz}
 OUT=${OUT:-initramfs.gz}
 MODROOT=${MODROOT:-/lib/modules}
 
+TC17_ROOTFS_SHA256=4eff7d1c521a77f00da07c56dd80d2c9ca4d667bf0919bcb7f05f86bf663a6ae
+EXPECT_SHA256=${ROOTFS_SHA256:-$TC17_ROOTFS_SHA256}
+
 command -v cpio > /dev/null || { echo "build: cpio is not installed (sudo apt install cpio)"; exit 1; }
+command -v sha256sum > /dev/null || { echo "build: sha256sum is not installed"; exit 1; }
 [ -s "$ROOTFS" ] || { echo "build: cannot find $ROOTFS (pass its path as the argument)"; exit 1; }
+printf '%s\n' "$EXPECT_SHA256" | grep -Eq '^[0-9a-fA-F]{64}$' || {
+	echo "build: invalid ROOTFS_SHA256 '$EXPECT_SHA256' (expected 64 hex digits)"
+	exit 1
+}
+ACTUAL_SHA256=$(sha256sum "$ROOTFS" | awk '{print tolower($1)}')
+EXPECT_LOWER=$(printf '%s' "$EXPECT_SHA256" | tr 'A-F' 'a-f')
+if [ "$ACTUAL_SHA256" != "$EXPECT_LOWER" ]; then
+	echo "build: SHA-256 mismatch for $ROOTFS"
+	echo "  expected: $EXPECT_LOWER"
+	echo "  actual  : $ACTUAL_SHA256"
+	echo "  (set ROOTFS_SHA256=<sha256> only after verifying a newer Tiny Core rootfs64.gz release)"
+	exit 1
+fi
+echo "build: verified $ROOTFS (sha256 $ACTUAL_SHA256)"
 for f in qvif qlink qvpn qvif-up qvif-down qinit.sh inittab nft-wrapper wg-wrapper qnat.nft nftb/ld.so nftb/bin/nft; do
 	[ -s "$HERE/$f" ] || { echo "build: $HERE/$f missing (qvif/qlink: run 'make'; nftb/: run 'sh fetch-nft.sh')"; exit 1; }
 done
@@ -34,7 +52,8 @@ echo "build: kernel modules for $KV"
 
 # We boot with rdinit=/sbin/init (busybox init) and our own inittab.
 if ! zcat "$ROOTFS" | cpio -it 2>/dev/null | grep -Eq '^(\./)?sbin/init$'; then
-	echo "build: WARNING: sbin/init not found in $ROOTFS - is it Tiny Core's rootfs64.gz?"
+	echo "build: ERROR: sbin/init not found in $ROOTFS - not a valid Tiny Core rootfs64.gz"
+	exit 1
 fi
 
 W=$(mktemp -d)

@@ -2,26 +2,59 @@
 # qvif-up VIF [CLIENT_IP...]
 # Called by qvif when a downstream qube's vif backend appears. Mirrors the
 # essentials of vif-route-qubes: gateway address on the vif, proxy_arp, a host
-# route to each client address, and the (vif . address) pair in the kill
-# switch's allow-set (which also stops a qube spoofing another's address).
-export PATH=/usr/local/sbin:/usr/local/bin:/sbin:/bin:/usr/sbin:/usr/bin
+# route to each client address, and the (vif . address) pair in the active
+# firewall allow-set (which also stops a qube spoofing another's address).
+export PATH=${QVPN_PATH:-/usr/local/sbin:/usr/local/bin:/sbin:/bin:/usr/sbin:/usr/bin}
+STATE=${QVPN_STATE:-/run}
+SYSNET=${QVPN_SYSNET:-/sys/class/net}
+
+isv4() {
+	printf "%s\n" "$1" | awk -F. '
+		NF != 4 { exit 1 }
+		{
+			for (i = 1; i <= 4; i++) {
+				if ($i !~ /^(0|[1-9][0-9]*)$/) exit 1
+				if ($i + 0 > 255) exit 1
+			}
+			exit 0
+		}
+	'
+}
+
 vif=$1
 shift
-gw=$(cat /run/qvgw 2>/dev/null)
-[ -n "$gw" ] || { echo "qvif-up: no gateway address in /run/qvgw" >&2; exit 1; }
+printf "%s\n" "$vif" | awk '/^vif[0-9]+\.[0-9]+$/ { ok = 1 } END { exit !ok }' || {
+	echo "qvif-up: invalid vif name '$vif'" >&2
+	exit 1
+}
+
+gw=$(cat "$STATE/qvgw" 2>/dev/null)
+isv4 "$gw" || { echo "qvif-up: no valid gateway address in $STATE/qvgw" >&2; exit 1; }
 
 n=0
-while [ ! -e "/sys/class/net/$vif" ]; do
+while [ ! -e "$SYSNET/$vif" ]; do
 	n=$((n + 1))
 	[ "$n" -gt 20 ] && { echo "qvif-up: $vif never appeared" >&2; exit 1; }
 	sleep 1
 done
 
 ifconfig "$vif" "$gw" netmask 255.255.255.255 up || exit 1
-echo 1 > "/proc/sys/net/ipv4/conf/$vif/proxy_arp"
-for a in "$@"; do
-	route add -host "$a" dev "$vif"
-	nft add element inet qvpn allowed "{ \"$vif\" . $a }" 2>/dev/null
-done
+[ -w "/proc/sys/net/ipv4/conf/$vif/proxy_arp" ] && echo 1 > "/proc/sys/net/ipv4/conf/$vif/proxy_arp"
+
+(
+	command -v flock >/dev/null 2>&1 && flock 9
+	for a in "$@"; do
+		isv4 "$a" || { echo "qvif-up: invalid client IP '$a'" >&2; exit 1; }
+		route -n 2>/dev/null | awk -v ip="$a" -v dev="$vif" '$1 == ip && $8 == dev && $4 ~ /H/ { ok = 1 } END { exit !ok }' ||
+			route add -host "$a" dev "$vif" || exit 1
+		if nft list table inet qvpn >/dev/null 2>&1; then
+			nft add element inet qvpn allowed "{ \"$vif\" . $a }" || exit 1
+		fi
+		if nft list table inet qnat >/dev/null 2>&1; then
+			nft add element inet qnat allowed "{ \"$vif\" . $a }" || exit 1
+		fi
+	done
+) 9>"$STATE/qvpn.lock" || exit 1
+
 echo "qvif-up: $vif gw=$gw clients=$*"
 exit 0
