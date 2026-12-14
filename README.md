@@ -1,6 +1,6 @@
 # Qubes Core WG
 
-> **Alpha, version 0.1.0-alpha.** Works for me, has had little some testing.
+> **Alpha, version 0.2.0-alpha.** Works for me, has had little some testing.
 >  may change without notice. See [Status](#status).
 
 A WireGuard VPN gateway qube for Qubes OS that fits in a ~9 MB initramfs: Tiny
@@ -240,7 +240,7 @@ userland is separate: download a newer `rootfs64.gz` and rebuild to update it.
     qcwg-new.sh            dom0: creates several gateway qubes, each with its own configs
     tests/                 fake-xenstore test for qvif, qvpn flow test, regression tests
     docs/DESIGN.md         how and why
-    VERSION                0.1.0-alpha
+    VERSION                0.2.0-alpha
 
 ## Tests
 
