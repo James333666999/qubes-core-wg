@@ -7,6 +7,9 @@
 #   qwg=NAME      which VPN config to use at boot  (see: qvpn list)
 #   qvgw=A.B.C.D  optional: address put on downstream vifs (default: qip)
 #   qmode=nat     optional: plain NAT, no VPN (for testing only)
+#   qwatch=off    optional: no tunnel watchdog (see 'qvpn watch' in qvpn)
+#   qprobe=IP     optional: address the watchdog pings through the tunnel
+#   qfail=next    optional: watchdog may rotate to the next config after repeated failures
 export PATH=/usr/local/sbin:/usr/local/bin:/sbin:/bin:/usr/sbin:/usr/bin
 
 log() { echo "qinit: $*"; }

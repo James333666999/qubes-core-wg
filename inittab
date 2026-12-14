@@ -1,5 +1,6 @@
 ::sysinit:/etc/qinit.sh
 ::respawn:/usr/local/sbin/qvif -v -u /usr/local/sbin/qvif-up -D /usr/local/sbin/qvif-down
+::respawn:/bin/sh -c '/usr/local/sbin/qvpn watch; sleep 30'
 hvc0::respawn:-/bin/sh
 ::ctrlaltdel:/sbin/reboot
 ::shutdown:/bin/umount -a -r

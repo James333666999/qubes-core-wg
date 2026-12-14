@@ -31,5 +31,17 @@ grep -E '^(FAIL|[0-9]+ passed)' "$T/newq.out"
 grep -q '^FAIL' "$T/newq.out" && fail=1
 grep -q ' 0 failed' "$T/newq.out" || fail=1
 
+echo "== tunnel watchdog (stubbed wg/ping/ifconfig/route)"
+sh tests/test_watch.sh > "$T/watch.out" 2>&1
+grep -E '^(FAIL|[0-9]+ passed)' "$T/watch.out"
+grep -q '^FAIL' "$T/watch.out" && fail=1
+grep -q ' 0 failed' "$T/watch.out" || fail=1
+
+echo "== qcwg-notify.sh (dom0 popup script, fake log directory and notify-send)"
+timeout 300 bash tests/test_notify.sh > "$T/notify.out" 2>&1
+grep -E '^(FAIL|[0-9]+ passed)' "$T/notify.out"
+grep -q '^FAIL' "$T/notify.out" && fail=1
+grep -q ' 0 failed' "$T/notify.out" || fail=1
+
 [ "$fail" -eq 0 ] && echo "ALL TESTS PASSED" || echo "TESTS FAILED"
 exit $fail

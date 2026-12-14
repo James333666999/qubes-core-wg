@@ -166,8 +166,20 @@ replaced while the qube runs). No rebuild is needed.
 | `qwg=` | config to use at boot; a unique part of a name works. If it matches nothing, the volume's default is used |
 | `qvgw=` | only if downstream qubes must see a different gateway address than `qip` |
 | `qmode=nat` | testing: plain NAT without a VPN |
+| `qwatch=off` | no tunnel watchdog (see below) |
+| `qprobe=` | address the watchdog pings through the tunnel (default: the VPN's DNS) |
+| `qfail=next` | the watchdog may rotate to the next config after repeated failures (changes your exit server) |
 
 `qip`/`qgw` belong to the qube: if you clone or rename it, update them.
+
+## Tunnel watchdog
+
+A dead WireGuard tunnel is silent, and behind a kill switch it looks like "no internet".
+`qvpn watch` (started by init) checks every 30 s, recreates the tunnel when it has died,
+logs what it saw (`qvpn log`), and writes `QCWG-STATE down` / `up` to the console. The optional
+`qcwg-notify.sh` in dom0 turns those into a popup. It never opens the kill switch.
+**Only tested against stubs so far.** Details, limits and how to find the cause of the
+failures: [docs/WATCHDOG.md](docs/WATCHDOG.md).
 
 ## Updating the kernel
 
@@ -210,6 +222,7 @@ userland is separate: download a newer `rootfs64.gz` and rebuild to update it.
 | Qubes warns the private volume is "120% full" | the import shrank the volume to the size of the tar. In dom0: `qvm-kill sys-vpn`, `qvm-volume resize sys-vpn:private 16777216`, `qvm-start sys-vpn` |
 | `qvm-volume import` fails with "not enough data (copied N bytes, expected M bytes)" | you used `--size M` or `--no-resize` with a tar shorter than M. Import with no options, then `qvm-volume resize QUBE:private 16777216` |
 | `NO HANDSHAKE` | endpoint unreachable, or the config expired or was revoked (regenerate it). Traffic is blocked, not leaked |
+| the tunnel dies after a while and nothing flows | the watchdog should notice within minutes and recreate it. `qvpn log` shows what it saw; [docs/WATCHDOG.md](docs/WATCHDOG.md) says how to read it |
 | `could not create wg0` | the kernel has no `wireguard` module |
 | downstream qube has no network | `qvpn` shows `vifs :` empty: `qvif` did not see it; look for `qvif:` lines on the console |
 | pings to the gateway's own address fail | normal with mirage-firewall; test with a public address |

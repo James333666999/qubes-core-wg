@@ -9,6 +9,11 @@
 #   qvpn boot          (init) load configs from the volume and bring up the default
 #   qvpn ruleset [NAME]  print the nft ruleset for a config (for checking)
 #   qvpn parse NAME      print what is read from a config
+#   qvpn health        one check right now: handshake age plus a probe through the tunnel
+#   qvpn watch         (init, respawned) the watchdog: checks every 30 s and repairs
+#   qvpn log [N]       the watchdog's events (RAM only), last N lines (default 40)
+#   qvpn pause|resume  stop/start the watchdog from acting (it keeps watching)
+#   qvpn testalert     send a fake down/up to the console, to try the dom0 popup
 #
 # Configs are plain WireGuard/ProtonVPN .conf files, packed into a tar by
 # mkvpn.sh and imported into this qube's private volume (xvdb). The tar is
@@ -499,6 +504,16 @@ status() {
 	else
 		echo "tunnel : $WG_IF not created"
 	fi
+	set -- $(cat "$STATE/qvpn.watch" 2>/dev/null)
+	if [ -z "$1" ]; then
+		w="not running"
+	else
+		w_age=$(($(date +%s) - $(num "$2")))
+		[ "$w_age" -lt 0 ] && w_age=0
+		w="$1 (checked ${w_age}s ago)"
+	fi
+	[ -e "$STATE/qvpn.pause" ] && w="PAUSED (qvpn resume). last: $w"
+	echo "watch  : $w   events: qvpn log"
 	echo "vifs   : $(route -n 2>/dev/null | awk '$8 ~ /^vif/ && $4 ~ /H/ {printf "%s=%s ", $8, $1}')"
 	if nft list table inet "$TABLE" >/dev/null 2>&1; then
 		echo "killsw : loaded"
@@ -507,6 +522,297 @@ status() {
 	else
 		echo "killsw : MISSING"
 	fi
+}
+
+# Take the "somebody is changing the tunnel" lock for a whole switch, including
+# the wait for the handshake. The watchdog skips its cycle while it is held.
+locked_activate() {
+	(
+		if command -v flock >/dev/null 2>&1; then
+			flock -n 8 || { log "the watchdog is working on the tunnel; waiting for it"; flock 8; }
+		fi
+		activate "$1"
+	) 8>"$STATE/qvpn.act"
+}
+
+# ---------------------------------------------------------------------------
+# Watchdog.
+#
+# WireGuard says nothing when a tunnel dies, and a dead tunnel behind a kill
+# switch looks exactly like "the internet is broken". 'qvpn watch' (started and
+# respawned by init) checks every 30 s, repairs what it can, and reports on the
+# console and in 'qvpn log'. Keepalive (already on: 25 s) only keeps NAT
+# mappings open; it neither notices nor repairs a dead tunnel.
+#
+# It never opens the kill switch: every repair goes through activate(), which
+# keeps it closed. If wg0 is brought down by hand it stays out of the way.
+#
+# Kernel options (all optional):
+#   qwatch=off     no watchdog
+#   qprobe=A.B.C.D probe this address through the tunnel (default: the VPN's DNS)
+#   qfail=next     after repeated failures, rotate to the next config (changes
+#                  your exit country/server, so it is off unless you ask)
+#
+# The console lines 'QCWG-STATE up' / 'QCWG-STATE down' are fixed words for
+# qcwg-notify.sh in dom0 (popup). Nothing else is meant to be parsed.
+# ---------------------------------------------------------------------------
+WATCH_INTERVAL=${QVPN_WATCH_INTERVAL:-30}
+WATCH_STALE=180 # WireGuard stops using a session 180 s after its handshake
+WATCH_SUSPECT=3 # silent probes in a row (with a fresh handshake) before acting
+WLOG=$STATE/qvpn.log
+CONSOLE=${QVPN_CONSOLE:-/dev/console}
+ARPTAB=${QVPN_ARP:-/proc/net/arp}
+
+num() {
+	case $1 in '' | *[!0-9]*) echo 0 ;; *) echo "$1" ;; esac
+}
+
+is_ipv4() {
+	(
+		case $1 in '' | *[!0-9.]* | .* | *. | *..*) exit 1 ;; esac
+		IFS=.
+		set -- $1
+		[ $# -eq 4 ] || exit 1
+		for o in "$@"; do [ "$o" -le 255 ] 2>/dev/null || exit 1; done
+	)
+}
+
+# One line to the console and to the RAM log (kept to the last ~400 lines).
+wlog() {
+	w_line="$(date '+%Y-%m-%d %H:%M:%S') $*"
+	echo "qvpn: $w_line"
+	(umask 077; echo "$w_line" >> "$WLOG")
+	if [ "$(wc -l < "$WLOG" 2>/dev/null)" -gt 400 ] 2>/dev/null; then
+		tail -n 200 "$WLOG" > "$WLOG.tmp" && mv "$WLOG.tmp" "$WLOG"
+	fi
+}
+
+# State word for dom0's popup script. In the background so a stuck console can
+# never stall the watchdog.
+alert() {
+	(printf '\nQCWG-STATE %s\n' "$1" >> "$CONSOLE") 2>/dev/null &
+}
+
+watch_mark() {
+	W_ST=$1
+	echo "$1 $(date +%s)" > "$STATE/qvpn.watch" 2>/dev/null
+}
+
+# Handshake age, rx/tx bytes. A clock set backwards reads as age 0, not stale.
+wg_stats() {
+	W_TS=$(num "$(wg show "$WG_IF" latest-handshakes 2>/dev/null | awk '{print $2; exit}')")
+	set -- $(wg show "$WG_IF" transfer 2>/dev/null | awk '{print $2, $3; exit}')
+	W_RX=$(num "$1")
+	W_TX=$(num "$2")
+	if [ "$W_TS" -gt 0 ]; then
+		W_AGE=$(($(date +%s) - W_TS))
+		[ "$W_AGE" -lt 0 ] && W_AGE=0
+		W_AGETXT="${W_AGE}s ago"
+	else
+		W_AGE=99999
+		W_AGETXT="never"
+	fi
+}
+
+probe_target() {
+	p=$(cmdline_val qprobe)
+	if [ -n "$p" ] && is_ipv4 "$p" && [ "$p" != "$EP_IP" ]; then echo "$p"; else echo "$DNS_VPN"; fi
+}
+
+# Needs EP_IP/DNS_VPN of the current config (parse_conf). Sets W_VERDICT:
+#   ok    healthy, or nothing to complain about yet
+#   warn  probe silent but not for long enough to act
+#   dead  no usable session, or the probe has been silent for WATCH_SUSPECT checks
+# A probe that has never been answered on this tunnel (some servers ignore ping)
+# is not held against it: then only the handshake age counts.
+watch_verdict() {
+	wg_stats
+	W_PROBE=$(probe_target)
+	if ping -c 2 -W 3 "$W_PROBE" >/dev/null 2>&1; then W_PONG=1; else W_PONG=0; fi
+	if [ "$W_PONG" -eq 1 ]; then w_ans=answered; else w_ans=SILENT; fi
+	W_INFO="handshake $W_AGETXT, rx $W_RX tx $W_TX, probe $W_PROBE $w_ans"
+	W_WHY=$W_INFO
+	if [ "$W_PONG" -eq 1 ]; then
+		W_PROBE_OK=1
+		W_SUS_N=0
+		W_VERDICT=ok
+	elif [ "$W_AGE" -gt "$WATCH_STALE" ]; then
+		W_VERDICT=dead
+	elif [ "$W_PROBE_OK" -eq 1 ]; then
+		[ "$W_SUS_N" -eq 0 ] && W_SUS_RX0=$W_LAST_RX
+		if [ $((W_RX - W_SUS_RX0)) -gt 1000 ]; then
+			W_SUS_N=0 # real traffic is arriving: the probe is the odd one out
+			W_VERDICT=ok
+		else
+			W_SUS_N=$((W_SUS_N + 1))
+			if [ "$W_SUS_N" -ge "$WATCH_SUSPECT" ]; then
+				W_VERDICT=dead
+				W_WHY="probe silent $W_SUS_N checks in a row: $W_INFO"
+			else
+				W_VERDICT=warn
+				wlog "probe silent ($W_SUS_N/$WATCH_SUSPECT): $W_INFO"
+			fi
+		fi
+	else
+		W_VERDICT=ok
+	fi
+	W_LAST_RX=$W_RX
+}
+
+# Facts about the uplink for the log (the kill switch blocks pinging the
+# gateway, but ARP is not filtered).
+uplink_report() {
+	u_gw=$(cat "$STATE/qgw" 2>/dev/null)
+	u_car=$(cat "$SYSNET/$UPLINK/carrier" 2>/dev/null)
+	u_arp=$(awk -v g="$u_gw" '$1 == g { print (($3 == "0x2") ? "ok" : "INCOMPLETE"); exit }' "$ARPTAB" 2>/dev/null)
+	echo "uplink: carrier=${u_car:-?} gateway-arp=${u_arp:-none}"
+}
+
+# Put back the uplink address and routes if they are gone (idempotent; the
+# endpoint route is re-added by activate). Returns 0 only if it changed something.
+uplink_fix() {
+	u_ip=$(cmdline_val qip)
+	u_gw=$(cat "$STATE/qgw" 2>/dev/null)
+	is_ipv4 "$u_ip" && is_ipv4 "$u_gw" && [ -d "$SYSNET/$UPLINK" ] || return 1
+	u_fixed=
+	if ! ifconfig "$UPLINK" 2>/dev/null | grep -qF "inet addr:$u_ip "; then
+		ifconfig "$UPLINK" "$u_ip" netmask 255.255.255.255 up && u_fixed="$u_fixed address"
+	fi
+	u_rt=$(route -n 2>/dev/null)
+	echo "$u_rt" | awk -v g="$u_gw" -v d="$UPLINK" '$1 == g && $8 == d && $4 ~ /H/ { f = 1 } END { exit (f ? 0 : 1) }' ||
+		{ route add -host "$u_gw" dev "$UPLINK" && u_fixed="$u_fixed gateway-route"; }
+	echo "$u_rt" | awk -v g="$u_gw" -v d="$UPLINK" '$1 == "0.0.0.0" && $2 == g && $3 == "0.0.0.0" && $8 == d { f = 1 } END { exit (f ? 0 : 1) }' ||
+		{ route add default gw "$u_gw" dev "$UPLINK" && u_fixed="$u_fixed default-route"; }
+	[ -n "$u_fixed" ] || return 1
+	wlog "uplink repaired:$u_fixed"
+	return 0
+}
+
+# The config after $1 in list order, wrapping round.
+next_name() {
+	names | awk -v c="$1" '{ a[NR] = $0; if ($0 == c) i = NR } END { if (NR == 0) exit 1; print a[(i % NR) + 1] }'
+}
+
+# One recovery attempt. 1: re-activate the same config (new wg0, new source port,
+# fresh conntrack). 2: repair the uplink first. 3 and on (with qfail=next): the
+# next config. Backs off between attempts: 30 s, 60 s, 2 min, 4 min, then 5 min.
+watch_recover() {
+	W_FAILN=$((W_FAILN + 1))
+	w_target=$W_CUR
+	[ "$W_FAILN" -ge 2 ] && uplink_fix
+	if [ "$W_FAILN" -ge 3 ] && [ "$(cmdline_val qfail)" = next ]; then
+		w_target=$(next_name "$W_CUR") || w_target=$W_CUR
+	fi
+	wlog "recovery attempt $W_FAILN: bringing the tunnel up again with $w_target"
+	if activate "$w_target"; then
+		wlog "attempt $W_FAILN: handshake ok with $w_target"
+	else
+		wlog "attempt $W_FAILN: no handshake with $w_target"
+	fi
+	case $W_FAILN in 1) W_SKIP=0 ;; 2) W_SKIP=1 ;; 3) W_SKIP=3 ;; 4) W_SKIP=7 ;; *) W_SKIP=9 ;; esac
+	W_SUS_N=0
+}
+
+watch_cycle() {
+	W_CUR=$(cat "$STATE/qvpn.cur" 2>/dev/null)
+	if [ -z "$W_CUR" ] || ! valid_name "$W_CUR" || [ ! -f "$VPNDIR/$W_CUR.conf" ]; then
+		watch_mark idle # closed, or never came up: nothing to watch
+		return
+	fi
+	if [ "$W_CUR" != "$W_SEEN" ]; then
+		W_SEEN=$W_CUR # a new tunnel: forget what the old one taught us
+		W_PROBE_OK=0
+		W_SUS_N=0
+	fi
+	if [ -e "$STATE/qvpn.pause" ]; then
+		watch_mark paused
+		return
+	fi
+	CONF=$VPNDIR/$W_CUR.conf
+	if ! parse_conf >/dev/null 2>&1; then
+		[ "$W_BADCONF" = "$W_CUR" ] || wlog "config $W_CUR no longer parses ('qvpn parse $W_CUR'); not watching it"
+		W_BADCONF=$W_CUR
+		watch_mark idle
+		return
+	fi
+	if [ -d "$SYSNET/$WG_IF" ]; then
+		w_fl=$(cat "$SYSNET/$WG_IF/flags" 2>/dev/null)
+		if [ -n "$w_fl" ]; then
+			case ${w_fl#0x} in
+			*[13579bdf]) ;;
+			*)
+				[ "$W_ST" = paused ] || wlog "$WG_IF was brought down by hand: hands off until it is up again (kill switch stays closed)"
+				watch_mark paused
+				return
+				;;
+			esac
+		fi
+		watch_verdict
+	else
+		W_VERDICT=dead
+		W_WHY="$WG_IF does not exist"
+	fi
+
+	case $W_VERDICT in
+	ok)
+		W_SKIP=0
+		if [ "$W_NET" != up ]; then
+			if [ "$W_NET" = down ]; then
+				wlog "tunnel RECOVERED ($W_CUR) after $W_FAILN recovery attempt(s): $W_INFO"
+			else
+				wlog "tunnel healthy ($W_CUR): $W_INFO"
+			fi
+			alert up
+			W_NET=up
+		fi
+		W_FAILN=0
+		watch_mark up
+		;;
+	warn)
+		watch_mark up
+		;;
+	dead)
+		if [ "$W_NET" != down ]; then
+			wlog "tunnel DOWN ($W_CUR): $W_WHY"
+			wlog "$(uplink_report)"
+			alert down
+			W_NET=down
+			W_FAILN=0
+			W_SKIP=0
+		fi
+		watch_mark down
+		if [ "$W_SKIP" -gt 0 ]; then W_SKIP=$((W_SKIP - 1)); else watch_recover; fi
+		;;
+	esac
+}
+
+watch() {
+	W_NET= W_ST= W_SEEN= W_BADCONF= W_PROBE_OK=0 W_SUS_N=0 W_SUS_RX0=0 W_LAST_RX=0 W_FAILN=0 W_SKIP=0
+	w_off=0
+	[ "$(cmdline_val qwatch)" = off ] && w_off=1
+	[ "$(cmdline_val qmode)" = nat ] && w_off=1
+	[ "$w_off" -eq 1 ] && wlog "watchdog off (qwatch=off, or qmode=nat)"
+	command -v flock >/dev/null 2>&1 || wlog "no flock here: the watchdog cannot avoid colliding with a manual 'qvpn use'"
+	w_n=0
+	while :; do
+		if [ "$w_off" -eq 1 ]; then
+			watch_mark off
+		else
+			{
+				if command -v flock >/dev/null 2>&1 && ! flock -n 8; then
+					: # 'qvpn use' or boot is switching the tunnel right now
+				else
+					watch_cycle
+				fi
+				:
+			} 8>"$STATE/qvpn.act" || echo "qvpn: watch: cannot open $STATE/qvpn.act"
+		fi
+		w_n=$((w_n + 1))
+		[ -n "$QVPN_WATCH_MAX" ] && [ "$w_n" -ge "$QVPN_WATCH_MAX" ] && break
+		sleep "$WATCH_INTERVAL"
+	done
+	wait
+	[ -n "$QVPN_WATCH_MAX" ] || sleep 30
 }
 
 cmd=${1:-status}
@@ -524,7 +830,7 @@ use)
 	ensure_configs
 	n=$(resolve_name "$2") || { log "no single config matches '$2'. Available: $(names | tr '\n' ' ')"; exit 1; }
 	[ "$n" = "$2" ] || log "'$2' -> $n"
-	activate "$n"
+	locked_activate "$n"
 	;;
 ruleset)
 	CONF=$VPNDIR/${2:-$(default_name)}.conf
@@ -552,10 +858,48 @@ boot)
 	load_configs || { log "no VPN configs found (import them with mkvpn.sh). Staying closed."; exit 1; }
 	n=$(default_name)
 	log "configs: $(names | tr '\n' ' ') - using '$n'"
-	activate "$n"
+	locked_activate "$n"
+	;;
+health)
+	W_CUR=$(cat "$STATE/qvpn.cur" 2>/dev/null)
+	valid_name "$W_CUR" && [ -f "$VPNDIR/$W_CUR.conf" ] || { echo "no tunnel is up (kill switch closed)"; exit 1; }
+	CONF=$VPNDIR/$W_CUR.conf
+	parse_conf || exit 1
+	[ -d "$SYSNET/$WG_IF" ] || { echo "DOWN: $WG_IF does not exist"; exit 1; }
+	W_PROBE_OK=0 W_SUS_N=0 W_SUS_RX0=0 W_LAST_RX=0
+	watch_verdict
+	if [ "$W_PONG" -eq 1 ]; then
+		echo "OK: $W_INFO"
+	elif [ "$W_AGE" -gt "$WATCH_STALE" ]; then
+		echo "DOWN: $W_INFO"
+		exit 1
+	else
+		echo "UNCLEAR: probe silent but the handshake is fresh: $W_INFO"
+	fi
+	;;
+watch) watch ;;
+log)
+	n=$(num "${2:-40}")
+	[ "$n" -gt 0 ] || n=40
+	[ -f "$WLOG" ] && tail -n "$n" "$WLOG" || echo "(no watchdog events yet)"
+	;;
+testalert)
+	alert down
+	sleep 5
+	alert up
+	wait
+	echo "sent 'QCWG-STATE down', then 'QCWG-STATE up' to the console (a popup shows if qcwg-notify.sh runs in dom0)"
+	;;
+pause)
+	: > "$STATE/qvpn.pause"
+	wlog "watchdog paused by hand ('qvpn resume' to continue)"
+	;;
+resume)
+	rm -f "$STATE/qvpn.pause"
+	wlog "watchdog resumed"
 	;;
 *)
-	echo "usage: qvpn [status|list|use NAME|closed|boot|ruleset [NAME]|parse NAME]"
+	echo "usage: qvpn [status|list|use NAME|closed|boot|ruleset [NAME]|parse NAME|health|log [N]|pause|resume|testalert]"
 	exit 2
 	;;
 esac
